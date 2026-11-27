@@ -44,6 +44,34 @@ const KEY_URLS = {
   zai: "https://z.ai/manage-apikey/apikey-list",
   nvidia: "https://build.nvidia.com/settings/api-keys",
 };
+// How each client is connected. Behaviour defaults come from the server's profile templates.
+const TEMPLATE_INFO = {
+  generic: {
+    name: "범용 (OpenAI 호환)",
+    where: "OpenAI 호환 API를 받는 앱의 API 주소·API 키·모델 칸",
+    url: "base",
+    recommended: "",
+  },
+  "immersive-translate": {
+    name: "Immersive Translate",
+    where: "확장 설정 → 번역 서비스에서 Custom AI(또는 OpenAI 사용자 지정)",
+    url: "chat",
+    recommended: "요청당 문단 수 4, 초당 요청 2~3",
+    note: "확장이 포트 11434·1234의 Origin을 바꿔 보내므로 이 두 포트는 쓰지 마세요.",
+  },
+  "world-story-studio": {
+    name: "World Story Studio",
+    where: "AI 공동 창작 설정 → 공급자 커스텀 API → API 연결에서 ‘Free API Router (이 PC)’ 프리셋",
+    url: "base",
+    recommended: "초당 최대 요청 1, 답변당 최대 새 문단 0(앱 기본)",
+  },
+};
+const TEST_KIND_TEXT = {
+  translate: "번역 요청을 보냅니다.",
+  json: "JSON 객체 하나를 요청하고, 답이 JSON인지 확인합니다.",
+  chat: "보낸 글에 짧게 답하게 합니다.",
+};
+const PROFILE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const LIMIT_FIELDS = [
   ["rpm", "분당 요청"],
   ["rpd", "일일 요청"],
@@ -93,9 +121,15 @@ const state = {
   activeTab: "status",
   tokenVisible: false,
   collapsed: loadCollapsed(),
+  configVersion: 2,
+  templates: {},
+  // Saved (effective) profiles from the server, and the editable copies in the 연동 tab.
   profiles: [],
-  story: { rows: [], timeoutSec: 120, jsonMode: true, builtIn: true },
+  profileDrafts: [],
+  defaultUid: "",
+  profilesDirty: false,
 };
+let nextUid = 1;
 const host = window.chrome && window.chrome.webview ? window.chrome.webview : null;
 
 // Which provider cards are folded, by provider id. Kept in the browser only.
@@ -247,6 +281,9 @@ function showTab(name) {
   }
   for (const section of document.querySelectorAll(".tab")) section.hidden = section.id !== `tab-${name}`;
   $("provider-toolbar").hidden = name !== "providers";
+  $("profile-toolbar").hidden = name !== "connect";
+  // Provider edits (names, order, new providers) show up in the profile cards.
+  if (name === "connect") renderProfiles();
   if (name === "logs") pollLogs();
   if (name === "status") refreshStatus();
 }
@@ -370,6 +407,8 @@ function setAllCollapsed(collapsed) {
 function draftFromRaw(raw) {
   const draft = structuredClone(raw);
   draft._originalId = typeof raw.id === "string" ? raw.id : undefined;
+  // Profiles refer to providers by this key, so renaming a provider before saving keeps its profile entries.
+  draft._key = draft._originalId ?? `new-${nextUid++}`;
   draft._keyMode = raw.apiKeyEnv && !raw.hasApiKey ? "env" : "inline";
   draft._newKey = "";
   draft._clearKey = false;
@@ -512,7 +551,7 @@ function providerCard(draft, index) {
   const datalist = el("datalist", { id: listId }, (MODEL_HINTS[preset] || []).map(model => el("option", { value: model })));
   const grid = el("div", { class: "grid" });
   grid.append(
-    field("이름 (id)", textInput(draft, "id", { placeholder: preset, maxlength: 64 }), "확장의 모델 칸에 넣으면 이 제공자만 씁니다"),
+    field("이름 (id)", textInput(draft, "id", { placeholder: preset, maxlength: 64 }), "앱의 모델 칸에 넣으면 이 제공자만 씁니다(기본 프로필 설정으로)"),
     field(
       "종류",
       el(
@@ -674,6 +713,7 @@ function addProvider() {
   const preset = $("add-preset").value;
   const draft = draftFromRaw({ id: uniqueId(preset), preset, model: (MODEL_HINTS[preset] || [])[0] || "" });
   draft._originalId = undefined;
+  draft._key = `new-${nextUid++}`;
   draft._collapsed = false;
   if (KEY_ENV_HINTS[preset]) draft._keyMode = "inline";
   state.drafts.push(draft);
@@ -687,7 +727,6 @@ function renderGeneral() {
   $("g-port").value = raw.port ?? 48735;
   $("g-maxWaitMs").value = raw.maxWaitMs ?? "";
   $("g-requestDeadlineMs").value = raw.requestDeadlineMs ?? "";
-  $("g-validateOutput").checked = raw.validateOutput !== false;
   $("g-spillOver").checked = raw.spillOver === true;
   $("g-allowedOrigins").value = Array.isArray(raw.allowedOrigins) ? raw.allowedOrigins.join("\n") : "";
 }
@@ -706,17 +745,29 @@ async function loadConfig() {
     return;
   }
   state.presets = data.presets || {};
+  state.templates = data.profileTemplates || {};
+  state.configVersion = data.configVersion || 2;
   state.configRaw = data.config || {};
   state.drafts = (Array.isArray(state.configRaw.providers) ? state.configRaw.providers : []).map(draftFromRaw);
   state.profiles = Array.isArray(data.profiles) ? data.profiles : [];
-  loadStoryDraft();
+  state.profileDrafts = state.profiles.map(profileDraft);
+  state.defaultUid = state.profileDrafts.find(draft => draft._originalId === data.defaultProfile)?._uid || "";
   $("config-path").textContent = data.path;
   setDirty(false);
+  setProfilesDirty(false);
   renderEditor();
   renderGeneral();
+  renderProfiles();
+  lastTargets = null;
+  renderTestTargets();
   if (data.errors?.length) showMessages("error", "설정 파일에 오류가 있습니다", data.errors);
   else if (data.warnings?.length) showMessages("warn", "확인할 점", data.warnings);
   else showMessages();
+  if (state.configVersion === 1) {
+    showProfileMessages("warn", "예전 형식(버전 1) 설정 파일입니다", [
+      "Immersive Translate와 World Story Studio 프로필을 자동으로 넣어 두었습니다. 한 번 저장하면 파일에 기록되고, 그 뒤로는 추가·삭제할 수 있습니다.",
+    ]);
+  } else showProfileMessages();
 }
 
 function buildPayload() {
@@ -726,11 +777,12 @@ function buildPayload() {
     if (value === "") delete raw[key];
     else raw[key] = Number(value);
   };
-  raw.version = 1;
+  raw.version = 2;
   numberOrDelete("port", "g-port");
   numberOrDelete("maxWaitMs", "g-maxWaitMs");
   numberOrDelete("requestDeadlineMs", "g-requestDeadlineMs");
-  raw.validateOutput = $("g-validateOutput").checked;
+  // Version 1 only: the batch check now lives on the Immersive Translate profile.
+  delete raw.validateOutput;
   raw.spillOver = $("g-spillOver").checked;
   const origins = $("g-allowedOrigins").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   if (origins.length) raw.allowedOrigins = origins;
@@ -755,10 +807,21 @@ function buildPayload() {
     }
     return out;
   });
+  const keyToId = new Map(state.drafts.map(draft => [draft._key, String(draft.id || "").trim()]));
+  raw.profiles = state.profileDrafts.map(draft => profilePayload(draft, keyToId));
+  const fallback = state.profileDrafts.find(draft => draft._uid === state.defaultUid);
+  if (fallback) raw.defaultProfile = fallback.id.trim();
+  else delete raw.defaultProfile;
   return raw;
 }
 
+/** Sends both tabs' edits, since they are one file. */
+async function putConfig() {
+  return api("/v1/admin/config", { method: "PUT", body: { config: buildPayload() } });
+}
+
 async function saveConfig() {
+  if (state.profilesDirty && !confirm("연동 탭에 저장하지 않은 변경이 있습니다. 함께 저장할까요?")) return;
   if (state.drafts.some(draft => draft._extraInvalid)) {
     showMessages("error", "‘요청 본문에 추가’ JSON이 올바르지 않습니다");
     $("config-messages").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -767,7 +830,7 @@ async function saveConfig() {
   const button = $("save-config");
   button.disabled = true;
   try {
-    const { ok, data } = await api("/v1/admin/config", { method: "PUT", body: { config: buildPayload() } });
+    const { ok, data } = await putConfig();
     if (!ok) {
       showMessages("error", "저장하지 않았습니다. 아래를 고쳐 주세요.", data?.errors || [data?.error?.message || "알 수 없는 오류"]);
       $("config-messages").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -786,27 +849,65 @@ async function saveConfig() {
 
 // ---------- test ----------
 let lastTargets = null;
+
+/** The profile whose client a test imitates: the named profile, else the default one. */
+function profileForTarget(target) {
+  const named = state.profiles.find(profile => profile.id === target);
+  if (named) return named;
+  const fallback = state.profileDrafts.find(draft => draft._uid === state.defaultUid);
+  return fallback ? state.profiles.find(profile => profile.id === fallback._originalId) : undefined;
+}
+
+function testKindFor(target) {
+  const profile = profileForTarget(target);
+  return (profile && state.templates[profile.template]?.test) || "chat";
+}
+
+function syncTestKind() {
+  const target = $("test-target").value || "auto";
+  const kind = testKindFor(target);
+  const profile = profileForTarget(target);
+  $("test-lang-field").hidden = kind !== "translate";
+  const pinned = state.status.some(provider => provider.id === target);
+  const route = pinned
+    ? `제공자 ${target}에만 보냅니다(${profile ? `기본 프로필 ${profile.id} 설정` : "범용 설정"}). `
+    : profile
+      ? `프로필 ${profile.id} 설정으로 보냅니다. `
+      : "기본 프로필이 없어 모든 제공자를 순서대로 씁니다. ";
+  $("test-kind").textContent = `${route}${TEST_KIND_TEXT[kind] || ""}`;
+}
+
 function renderTestTargets() {
   const select = $("test-target");
   const current = select.value;
-  const ids = state.status.filter(provider => provider.enabled).map(provider => provider.id);
+  const providerIds = state.status.filter(provider => provider.enabled).map(provider => provider.id);
+  const profileIds = state.profiles.map(profile => profile.id);
+  const fallback = state.profiles.find(profile => state.profileDrafts.some(draft => draft._uid === state.defaultUid && draft._originalId === profile.id));
+  const signature = [fallback?.id || "", ...profileIds, "|", ...providerIds].join("\n");
   // Rebuilding the options closes an open dropdown, so only do it when the list changed.
-  if (lastTargets === ids.join("\n")) return;
-  lastTargets = ids.join("\n");
-  const options = [el("option", { value: "auto", text: "auto (순서대로 전환)" }), ...ids.map(id => el("option", { value: id, text: id }))];
+  if (lastTargets === signature) return;
+  lastTargets = signature;
+  const options = [el("option", { value: "auto", text: fallback ? `auto (기본 프로필: ${fallback.id})` : "auto (모든 제공자를 순서대로)" })];
+  if (profileIds.length) options.push(el("optgroup", { label: "프로필" }, profileIds.map(id => el("option", { value: id, text: id }))));
+  if (providerIds.length) options.push(el("optgroup", { label: "제공자 하나만" }, providerIds.map(id => el("option", { value: id, text: id }))));
   select.replaceChildren(...options);
   if ([...select.options].some(option => option.value === current)) select.value = current;
+  syncTestKind();
 }
 
 function renderResult(result, target) {
   const box = el("div", { class: "card" });
   const head = el("div", { class: "result-head" });
+  const via = result.profile ? el("span", { class: "muted", text: `프로필 ${result.profile}` }) : null;
   if (result.ok) {
     head.append(el("span", { class: "pill pill-ok", text: "성공" }), el("strong", { text: result.provider }), el("span", { class: "muted", text: `${result.model} · ${formatMs(result.ms)}` }));
     if (result.usage?.total_tokens) head.append(el("span", { class: "muted", text: `토큰 ${result.usage.total_tokens}` }));
+    if (via) head.append(via);
+    if (result.kind === "json") head.append(el("span", { class: result.json ? "pill pill-ok" : "pill pill-wait", text: result.json ? "JSON 맞음" : "JSON 아님" }));
     box.append(head, el("pre", { class: "result-text", text: result.content }));
   } else {
     head.append(el("span", { class: "pill pill-bad", text: `실패 ${result.status || ""}` }), el("strong", { text: target }), el("span", { class: "muted", text: formatMs(result.ms) }));
+    if (via) head.append(via);
     box.append(head, el("div", { text: result.message || result.error?.message || "알 수 없는 오류" }));
     if (result.retryAfterMs) box.append(el("div", { class: "muted small", text: `다음 시도 가능: ${Math.ceil(result.retryAfterMs / 1000)}초 후` }));
   }
@@ -861,94 +962,434 @@ async function runAll() {
   }
 }
 
-// ---------- connect ----------
-function storyEndpoint() {
+// ---------- profiles (연동) ----------
+function baseEndpoint() {
   return state.info ? state.info.endpoint.replace(/\/chat\/completions$/, "") : "";
 }
 
-// The effective "story" profile (built-in default when the file has none) as editable rows: listed providers in
-// order and switched on, then the remaining providers switched off.
-function loadStoryDraft() {
-  const story = state.profiles.find(profile => profile.id === "story");
-  const providers = Array.isArray(state.configRaw?.providers) ? state.configRaw.providers.filter(item => item && typeof item.id === "string") : [];
-  const listed = story ? story.providers : [];
-  const rows = listed.map(id => ({ id, on: true, model: story.models?.[id] || "" }));
-  for (const provider of providers) if (!listed.includes(provider.id)) rows.push({ id: provider.id, on: false, model: "" });
-  state.story = { rows: rows.filter(row => providers.some(item => item.id === row.id)), timeoutSec: Math.round((story?.timeoutMs ?? 120_000) / 1_000), jsonMode: story ? story.jsonMode !== false : true, builtIn: story ? story.builtIn : true };
-  renderStory();
+function setProfilesDirty(value = true) {
+  state.profilesDirty = value;
+  $("connect-dirty-dot").hidden = !value;
+  $("profile-dirty-note").hidden = !value;
 }
 
-function renderStory() {
-  const providers = Array.isArray(state.configRaw?.providers) ? state.configRaw.providers : [];
-  const box = $("story-providers");
-  const rows = state.story.rows;
-  box.replaceChildren(
-    ...rows.map((row, index) => {
-      const provider = providers.find(item => item.id === row.id) || {};
-      const listId = `story-models-${index}`;
-      const move = (delta) => {
-        const target = index + delta;
-        if (target < 0 || target >= rows.length) return;
-        [rows[index], rows[target]] = [rows[target], rows[index]];
-        renderStory();
-      };
-      return el(
-        "div",
-        { class: `story-row${row.on ? "" : " off"}` },
-        el("input", { type: "checkbox", checked: row.on, "aria-label": `${row.id} 사용`, onchange: event => { row.on = event.target.checked; renderStory(); } }),
-        el("div", { class: "name" }, row.id, el("small", { text: `${PRESET_LABELS[provider.preset] || provider.preset || ""} · ${provider.model || ""}` })),
-        el("input", { value: row.model, placeholder: provider.model || "제공자 모델", list: listId, "aria-label": `${row.id} story 모델`, oninput: event => { row.model = event.target.value.trim(); } }),
-        el("datalist", { id: listId }, (MODEL_HINTS[provider.preset] || []).map(model => el("option", { value: model }))),
-        el("div", { class: "move" },
-          el("button", { type: "button", class: "small-btn", text: "▲", "aria-label": "위로", disabled: index === 0, onclick: () => move(-1) }),
-          el("button", { type: "button", class: "small-btn", text: "▼", "aria-label": "아래로", disabled: index === rows.length - 1, onclick: () => move(1) })),
-      );
-    }),
+function showProfileMessages(kind, title, items = []) {
+  const box = $("profile-messages");
+  box.replaceChildren();
+  if (!title && !items.length) return;
+  box.append(el("div", { class: `messages ${kind}` }, el("strong", { text: title }), items.length ? el("ul", {}, items.map(item => el("li", { text: item }))) : null));
+}
+
+function templateOf(draft) {
+  return state.templates[draft.template] || { label: draft.template, outputCheck: "none", jsonMode: true, test: "chat" };
+}
+
+/** An editable copy of an effective profile. Models are kept by provider key; `rows` is the hand-picked order. */
+function profileDraft(profile) {
+  const keyOf = new Map(state.drafts.map(draft => [draft._originalId, draft._key]));
+  const models = {};
+  for (const [id, model] of Object.entries(profile.models || {})) if (keyOf.has(id)) models[keyOf.get(id)] = model;
+  return {
+    _uid: `p${nextUid++}`,
+    _originalId: profile.id,
+    id: profile.id,
+    label: profile.label || "",
+    template: profile.template,
+    auto: !profile.providersListed,
+    rows: profile.providersListed ? profile.providers.filter(id => keyOf.has(id)).map(id => ({ key: keyOf.get(id), on: true })) : [],
+    models,
+    timeoutSec: profile.timeoutMs ? profile.timeoutMs / 1000 : "",
+    deadlineSec: profile.requestDeadlineMs ? profile.requestDeadlineMs / 1000 : "",
+    jsonMode: profile.jsonMode,
+    outputCheck: profile.outputCheck,
+  };
+}
+
+function freshProfileDraft(templateId, id) {
+  const defaults = state.templates[templateId] || {};
+  return {
+    _uid: `p${nextUid++}`,
+    _originalId: undefined,
+    id,
+    label: defaults.label || templateId,
+    template: templateId,
+    auto: true,
+    rows: [],
+    models: {},
+    timeoutSec: defaults.timeoutMs ? defaults.timeoutMs / 1000 : "",
+    deadlineSec: defaults.requestDeadlineMs ? defaults.requestDeadlineMs / 1000 : "",
+    jsonMode: defaults.jsonMode !== false,
+    outputCheck: defaults.outputCheck || "none",
+  };
+}
+
+/** Provider keys in the template's preferred order (presets first by rank, then config order). */
+function templateOrder(draft) {
+  const order = templateOf(draft).presetOrder;
+  const entries = state.drafts.map((provider, index) => ({ key: provider._key, preset: presetOf(provider), index }));
+  if (order) {
+    const rank = preset => {
+      const index = order.indexOf(preset);
+      return index < 0 ? order.length : index;
+    };
+    entries.sort((a, b) => rank(a.preset) - rank(b.preset) || a.index - b.index);
+  }
+  return entries.map(entry => entry.key);
+}
+
+/** Rows for display: the template order when automatic, else the saved order plus providers added since (off). */
+function profileRows(draft) {
+  if (draft.auto) return templateOrder(draft).map(key => ({ key, on: true }));
+  const keys = new Set(state.drafts.map(provider => provider._key));
+  const rows = draft.rows.filter(row => keys.has(row.key));
+  for (const key of templateOrder(draft)) if (!rows.some(row => row.key === key)) rows.push({ key, on: false });
+  draft.rows = rows;
+  return rows;
+}
+
+function profilePayload(draft, keyToId) {
+  const defaults = templateOf(draft);
+  const out = { id: draft.id.trim(), template: draft.template };
+  const label = draft.label.trim();
+  if (label && label !== defaults.label) out.label = label;
+  if (!draft.auto) out.providers = profileRows(draft).filter(row => row.on).map(row => keyToId.get(row.key)).filter(Boolean);
+  const models = {};
+  for (const [key, model] of Object.entries(draft.models)) {
+    const id = keyToId.get(key);
+    if (id && model) models[id] = model;
+  }
+  if (Object.keys(models).length) out.models = models;
+  const seconds = (value, fallbackMs) => {
+    if (value === "" || value === undefined || value === null) return undefined;
+    const ms = Math.round(Number(value) * 1000);
+    return ms === fallbackMs ? undefined : ms;
+  };
+  const timeoutMs = seconds(draft.timeoutSec, defaults.timeoutMs);
+  if (timeoutMs !== undefined) out.timeoutMs = timeoutMs;
+  const requestDeadlineMs = seconds(draft.deadlineSec, defaults.requestDeadlineMs);
+  if (requestDeadlineMs !== undefined) out.requestDeadlineMs = requestDeadlineMs;
+  if (draft.jsonMode !== defaults.jsonMode) out.jsonMode = draft.jsonMode;
+  if (draft.outputCheck !== defaults.outputCheck) out.outputCheck = draft.outputCheck;
+  return out;
+}
+
+function uniqueProfileId(base) {
+  const taken = new Set([...state.profileDrafts.map(draft => draft.id.toLowerCase()), ...state.drafts.map(draft => String(draft.id || "").toLowerCase()), "auto"]);
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let n = 2; ; n += 1) if (!taken.has(`${base}-${n}`.toLowerCase())) return `${base}-${n}`;
+}
+
+function profileProblems() {
+  const problems = [];
+  const providerIds = new Set(state.drafts.map(draft => String(draft.id || "").toLowerCase()));
+  const seen = new Set();
+  for (const draft of state.profileDrafts) {
+    const id = draft.id.trim();
+    const name = id || "(이름 없음)";
+    if (!PROFILE_ID.test(id) || id.toLowerCase() === "auto") problems.push(`${name}: 이름은 영문·숫자로 시작하고 영문·숫자·. _ -만 쓸 수 있으며 auto는 쓸 수 없습니다`);
+    else if (providerIds.has(id.toLowerCase())) problems.push(`${name}: 제공자 이름과 겹칩니다`);
+    else if (seen.has(id.toLowerCase())) problems.push(`${name}: 같은 이름의 프로필이 있습니다`);
+    seen.add(id.toLowerCase());
+    if (!draft.auto && !profileRows(draft).some(row => row.on)) problems.push(`${name}: 제공자를 하나 이상 고르세요`);
+    if (draft.timeoutSec !== "" && !(Number(draft.timeoutSec) >= 5 && Number(draft.timeoutSec) <= 300)) problems.push(`${name}: 시도당 대기는 5~300초`);
+    if (draft.deadlineSec !== "" && !(Number(draft.deadlineSec) >= 10 && Number(draft.deadlineSec) <= 300)) problems.push(`${name}: 요청 전체 한도는 10~300초`);
+  }
+  return problems;
+}
+
+function renderDefaultSelect() {
+  const select = $("default-profile");
+  select.replaceChildren(
+    el("option", { value: "", text: "없음 — 모든 제공자를 순서대로 (범용)" }),
+    ...state.profileDrafts.map(draft => el("option", { value: draft._uid, text: `${draft.id || "(이름 없음)"} · ${TEMPLATE_INFO[draft.template]?.name || draft.template}` })),
   );
-  $("story-timeout").value = String(state.story.timeoutSec);
-  $("story-json").checked = state.story.jsonMode;
-  $("story-state").textContent = state.story.builtIn ? "기본값 사용 중" : "직접 설정함";
+  select.value = state.defaultUid;
 }
 
-async function saveStory(reset = false) {
+function renderProfiles() {
+  renderDefaultSelect();
+  const list = $("profile-list");
+  list.replaceChildren();
+  if (!state.profileDrafts.length) {
+    list.append(el("div", { class: "card empty", text: "연동이 없습니다. 위에서 종류를 고르고 ‘연동 추가’를 누르세요. 없어도 모델 auto로 모든 제공자를 쓸 수 있습니다." }));
+    return;
+  }
+  for (const draft of state.profileDrafts) list.append(profileCard(draft));
+}
+
+function guideBox(draft) {
+  const info = TEMPLATE_INFO[draft.template] || TEMPLATE_INFO.generic;
+  const isDefault = draft._uid === state.defaultUid;
+  const url = info.url === "chat" ? (state.info ? state.info.endpoint : "") : baseEndpoint();
+  const box = el(
+    "div",
+    { class: "guide kv" },
+    el("div", { class: "k", text: "넣을 곳" }),
+    el("div", { class: "v", text: info.where }),
+    el("div", { class: "k", text: info.url === "chat" ? "API URL" : "API 주소" }),
+    el("div", { class: "v" }, el("code", { text: url }), el("button", { type: "button", class: "small-btn", text: "복사", onclick: () => copyText(url, "주소") })),
+    el("div", { class: "k", text: "API 키" }),
+    el("div", { class: "v" }, el("span", { text: "위의 API Key(로컬 토큰)" }), el("button", { type: "button", class: "small-btn", text: "복사", onclick: () => copyText(state.token, "API Key") })),
+    el("div", { class: "k", text: "모델" }),
+    el("div", { class: "v" }, el("code", { text: draft.id || "?" }), isDefault ? el("span", { class: "muted", text: "기본 프로필이라 auto도 됩니다" }) : null),
+  );
+  if (info.recommended) box.append(el("div", { class: "k", text: "권장값" }), el("div", { class: "v", text: info.recommended }));
+  if (info.note) box.append(el("div", { class: "k", text: "주의" }), el("div", { class: "v", text: info.note }));
+  return box;
+}
+
+function profileCard(draft) {
+  const defaults = templateOf(draft);
+  const isDefault = draft._uid === state.defaultUid;
+  const changed = (rerender = false) => {
+    setProfilesDirty();
+    if (rerender) renderProfiles();
+  };
+  const card = el("div", { class: "card profile-card" });
+  const kindName = TEMPLATE_INFO[draft.template]?.name || draft.template;
+  const customLabel = draft.label && draft.label !== defaults.label ? draft.label : "";
+  card.append(
+    el(
+      "div",
+      { class: "provider-head" },
+      el("span", { class: "title", text: customLabel || kindName }),
+      customLabel ? el("span", { class: "badge", text: kindName }) : null,
+      el("code", { text: draft.id || "?", title: "앱이 모델로 보내는 값" }),
+      isDefault ? el("span", { class: "pill pill-ok", text: "기본" }) : null,
+      el("span", { class: "grow" }),
+      el("button", {
+        type: "button",
+        text: "테스트",
+        disabled: !draft._originalId,
+        title: draft._originalId ? "저장된 설정으로 이 프로필에 테스트 요청" : "저장 후 테스트할 수 있습니다",
+        onclick: () => {
+          if (state.profilesDirty || state.dirty) {
+            toast("변경 사항을 먼저 저장하세요");
+            return;
+          }
+          showTab("test");
+          $("test-target").value = draft._originalId;
+          syncTestKind();
+          runTest(draft._originalId);
+        },
+      }),
+      el("button", {
+        type: "button",
+        text: "기본값으로",
+        title: "이 종류의 기본 설정으로 되돌립니다(이름은 유지)",
+        onclick: () => {
+          const fresh = freshProfileDraft(draft.template, draft.id);
+          Object.assign(draft, { ...fresh, _uid: draft._uid, _originalId: draft._originalId });
+          changed(true);
+        },
+      }),
+      el("button", {
+        type: "button",
+        class: "danger",
+        text: "삭제",
+        onclick: () => {
+          if (!confirm(`${draft.id} 연동을 지울까요? 이 이름으로 오는 요청은 기본 프로필로 처리됩니다.`)) return;
+          state.profileDrafts = state.profileDrafts.filter(item => item !== draft);
+          if (state.defaultUid === draft._uid) state.defaultUid = "";
+          changed(true);
+        },
+      }),
+    ),
+  );
+  card.append(guideBox(draft));
+
+  const names = el(
+    "div",
+    { class: "grid" },
+    field("이름 (id) — 앱이 모델로 보내는 값", el("input", {
+      type: "text",
+      value: draft.id,
+      maxlength: 64,
+      oninput: event => {
+        draft.id = event.target.value.trim();
+        event.target.classList.toggle("invalid", !PROFILE_ID.test(draft.id) || draft.id.toLowerCase() === "auto");
+        setProfilesDirty();
+      },
+      onchange: () => renderProfiles(),
+    })),
+    field("표시 이름", el("input", {
+      type: "text",
+      value: draft.label === defaults.label ? "" : draft.label,
+      maxlength: 60,
+      placeholder: TEMPLATE_INFO[draft.template]?.name || defaults.label,
+      oninput: event => {
+        draft.label = event.target.value.trim() || defaults.label;
+        setProfilesDirty();
+      },
+      onchange: () => renderProfiles(),
+    })),
+  );
+  card.append(names);
+
+  const rows = profileRows(draft);
+  const providersBox = el("div", { class: "route-providers" });
+  rows.forEach((row, index) => {
+    const provider = state.drafts.find(item => item._key === row.key) || {};
+    const preset = presetOf(provider);
+    const listId = `${draft._uid}-models-${index}`;
+    const move = delta => {
+      const target = index + delta;
+      if (target < 0 || target >= rows.length) return;
+      [rows[index], rows[target]] = [rows[target], rows[index]];
+      draft.rows = rows;
+      changed(true);
+    };
+    providersBox.append(
+      el(
+        "div",
+        { class: `route-row${row.on ? "" : " off"}` },
+        el("input", {
+          type: "checkbox",
+          checked: row.on,
+          disabled: draft.auto,
+          "aria-label": `${provider.id} 사용`,
+          onchange: event => {
+            row.on = event.target.checked;
+            draft.rows = rows;
+            changed(true);
+          },
+        }),
+        el("div", { class: "name" }, provider.id || "(이름 없음)", el("small", { text: `${PRESET_LABELS[preset] || preset} · ${provider.model || ""}` })),
+        el("input", {
+          value: draft.models[row.key] || "",
+          placeholder: provider.model || "제공자 모델",
+          list: listId,
+          "aria-label": `${provider.id} 모델 (이 프로필에서만)`,
+          oninput: event => {
+            const value = event.target.value.trim();
+            if (value) draft.models[row.key] = value;
+            else delete draft.models[row.key];
+            setProfilesDirty();
+          },
+        }),
+        el("datalist", { id: listId }, (MODEL_HINTS[preset] || []).map(model => el("option", { value: model }))),
+        el(
+          "div",
+          { class: "move" },
+          el("button", { type: "button", class: "small-btn", text: "▲", "aria-label": "위로", disabled: draft.auto || index === 0, onclick: () => move(-1) }),
+          el("button", { type: "button", class: "small-btn", text: "▼", "aria-label": "아래로", disabled: draft.auto || index === rows.length - 1, onclick: () => move(1) }),
+        ),
+      ),
+    );
+  });
+  if (!rows.length) providersBox.append(el("div", { class: "muted small", text: "제공자 설정에 제공자가 없습니다." }));
+  card.append(
+    el("h3", { class: "route-title", text: "제공자 순서" }),
+    el(
+      "label",
+      { class: "check" },
+      el("input", {
+        type: "checkbox",
+        checked: draft.auto,
+        onchange: event => {
+          if (event.target.checked) draft.auto = true;
+          else {
+            draft.rows = templateOrder(draft).map(key => ({ key, on: true }));
+            draft.auto = false;
+          }
+          changed(true);
+        },
+      }),
+      defaults.presetOrder ? "모든 제공자를 이 종류의 권장 순서로 (새 제공자도 자동 포함)" : "모든 제공자를 제공자 설정 순서로 (새 제공자도 자동 포함)",
+    ),
+    el("p", { class: "muted small", text: "모델 칸을 비우면 제공자 설정의 모델을 씁니다. 분당 토큰 한도보다 큰 요청은 그 제공자를 부르지 않고 건너뜁니다." }),
+    providersBox,
+  );
+
+  const numberField = (label, key, placeholderMs, min, max, note) =>
+    field(
+      label,
+      el("input", {
+        type: "number",
+        min,
+        max,
+        step: 5,
+        value: draft[key],
+        placeholder: placeholderMs ? String(placeholderMs / 1000) : "",
+        oninput: event => {
+          draft[key] = event.target.value === "" ? "" : Number(event.target.value);
+          setProfilesDirty();
+        },
+      }),
+      note,
+    );
+  card.append(
+    el(
+      "div",
+      { class: "grid options" },
+      numberField("시도당 대기 (초)", "timeoutSec", defaults.timeoutMs, 5, 300, defaults.timeoutMs ? `비우면 ${defaults.timeoutMs / 1000}초` : "비우면 제공자별 값"),
+      numberField("요청 전체 한도 (초)", "deadlineSec", defaults.requestDeadlineMs, 10, 300, defaults.requestDeadlineMs ? `비우면 ${defaults.requestDeadlineMs / 1000}초` : "비우면 일반 설정의 값"),
+      el(
+        "label",
+        { class: "check wide" },
+        el("input", { type: "checkbox", checked: draft.jsonMode, onchange: event => { draft.jsonMode = event.target.checked; setProfilesDirty(); } }),
+        "JSON 모드 전달",
+        el("small", { class: "muted", text: "앱이 JSON을 요청하면 제공자에 json_object를 요청합니다. 거절하는 제공자는 자동으로 빼고 다시 보냅니다." }),
+      ),
+      el(
+        "label",
+        { class: "check wide" },
+        el("input", {
+          type: "checkbox",
+          checked: draft.outputCheck === "translation-batch",
+          onchange: event => {
+            draft.outputCheck = event.target.checked ? "translation-batch" : "none";
+            setProfilesDirty();
+          },
+        }),
+        "다중 문단 형식 검증",
+        el("small", { class: "muted", text: "[[p1]] 표시나 %% 구분자가 빠진 번역은 다른 제공자로 다시 보냅니다. Immersive Translate용입니다." }),
+      ),
+    ),
+  );
+  return card;
+}
+
+function addProfile() {
+  const templateId = $("add-template").value;
+  const defaults = state.templates[templateId] || {};
+  const draft = freshProfileDraft(templateId, uniqueProfileId(defaults.suggestedId || templateId));
+  state.profileDrafts.push(draft);
+  if (!state.defaultUid && templateId === "immersive-translate") state.defaultUid = draft._uid;
+  setProfilesDirty();
+  renderProfiles();
+  $("profile-list").lastElementChild?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function saveProfiles() {
   if (state.dirty && !confirm("제공자 설정에 저장하지 않은 변경이 있습니다. 함께 저장할까요?")) return;
-  const timeoutSec = Number($("story-timeout").value);
-  if (!reset && !(Number.isInteger(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 300)) {
-    toast("시도당 대기는 5~300초 정수로 넣어 주세요");
+  const problems = profileProblems();
+  if (problems.length) {
+    showProfileMessages("error", "저장하지 않았습니다. 아래를 고쳐 주세요.", problems);
+    $("profile-messages").scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
-  const on = state.story.rows.filter(row => row.on);
-  if (!reset && !on.length) {
-    toast("제공자를 하나 이상 골라 주세요");
-    return;
-  }
-  const payload = buildPayload();
-  const others = (Array.isArray(payload.profiles) ? payload.profiles : []).filter(profile => !profile || profile.id !== "story");
-  if (!reset) {
-    const models = {};
-    for (const row of on) if (row.model) models[row.id] = row.model;
-    others.push({ id: "story", label: "World Story Studio", providers: on.map(row => row.id), models, timeoutMs: timeoutSec * 1_000, requestDeadlineMs: 300_000, jsonMode: $("story-json").checked });
-  }
-  if (others.length) payload.profiles = others;
-  else delete payload.profiles;
-  const buttons = [$("story-save"), $("story-reset")];
-  for (const button of buttons) button.disabled = true;
+  const button = $("save-profiles");
+  button.disabled = true;
   try {
-    const { ok, data } = await api("/v1/admin/config", { method: "PUT", body: { config: payload } });
+    const { ok, data } = await putConfig();
     if (!ok) {
-      toast("저장하지 않았습니다: " + ((data?.errors || [data?.error?.message || "알 수 없는 오류"]).join(", ")));
+      showProfileMessages("error", "저장하지 않았습니다. 아래를 고쳐 주세요.", data?.errors || [data?.error?.message || "알 수 없는 오류"]);
+      $("profile-messages").scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
     await loadConfig();
-    toast(reset ? "story 프로필을 기본값으로 되돌렸습니다" : "story 프로필을 저장하고 바로 적용했습니다");
+    showProfileMessages(data.warnings?.length ? "warn" : "ok", "저장하고 바로 적용했습니다", data.warnings || []);
+    toast("저장됨");
+    refreshStatus();
   } finally {
-    for (const button of buttons) button.disabled = false;
+    button.disabled = false;
   }
 }
 
 function renderConnect() {
-  $("story-endpoint").textContent = storyEndpoint();
   $("endpoint").textContent = state.info ? state.info.endpoint : "";
+  $("base-endpoint").textContent = baseEndpoint();
   $("token-view").textContent = state.tokenVisible ? state.token : "••••••••••••••••";
   $("toggle-token").textContent = state.tokenVisible ? "숨기기" : "보기";
 }
@@ -1034,7 +1475,7 @@ function wire() {
     if (state.dirty && !confirm("저장하지 않은 변경을 버릴까요?")) return;
     loadConfig();
   });
-  for (const id of ["g-port", "g-maxWaitMs", "g-requestDeadlineMs", "g-validateOutput", "g-spillOver", "g-allowedOrigins"]) {
+  for (const id of ["g-port", "g-maxWaitMs", "g-requestDeadlineMs", "g-spillOver", "g-allowedOrigins"]) {
     $(id).addEventListener("input", () => setDirty());
     $(id).addEventListener("change", () => setDirty());
   }
@@ -1042,12 +1483,20 @@ function wire() {
   $("run-all").addEventListener("click", runAll);
   $("copy-endpoint").addEventListener("click", () => copyText(state.info ? state.info.endpoint : "", "API URL"));
   $("copy-token").addEventListener("click", () => copyText(state.token, "API Key"));
-  $("copy-story-endpoint").addEventListener("click", () => copyText(storyEndpoint(), "API 주소"));
-  $("copy-story-token").addEventListener("click", () => copyText(state.token, "API 키"));
-  $("story-save").addEventListener("click", () => saveStory(false));
-  $("story-reset").addEventListener("click", () => saveStory(true));
-  $("story-timeout").addEventListener("input", event => { state.story.timeoutSec = Number(event.target.value); });
-  $("story-json").addEventListener("change", event => { state.story.jsonMode = event.target.checked; });
+  $("copy-base-endpoint").addEventListener("click", () => copyText(baseEndpoint(), "Base URL"));
+  $("add-template").replaceChildren(...Object.keys(TEMPLATE_INFO).map(key => el("option", { value: key, text: TEMPLATE_INFO[key].name })));
+  $("add-profile").addEventListener("click", addProfile);
+  $("save-profiles").addEventListener("click", saveProfiles);
+  $("reload-profiles").addEventListener("click", () => {
+    if ((state.profilesDirty || state.dirty) && !confirm("저장하지 않은 변경을 버릴까요? (제공자 설정 탭의 변경도 함께 되돌립니다)")) return;
+    loadConfig();
+  });
+  $("default-profile").addEventListener("change", event => {
+    state.defaultUid = event.target.value;
+    setProfilesDirty();
+    renderProfiles();
+  });
+  $("test-target").addEventListener("change", syncTestKind);
   $("toggle-token").addEventListener("click", () => {
     state.tokenVisible = !state.tokenVisible;
     renderConnect();
@@ -1065,13 +1514,13 @@ function wire() {
   if (host) {
     $("host-actions").hidden = false;
     $("restart-router").addEventListener("click", () => {
-      if (state.dirty && !confirm("저장하지 않은 변경이 있습니다. 그래도 재시작할까요?")) return;
+      if ((state.dirty || state.profilesDirty) && !confirm("저장하지 않은 변경이 있습니다. 그래도 재시작할까요?")) return;
       host.postMessage({ type: "restart-router" });
     });
     $("open-folder").addEventListener("click", () => host.postMessage({ type: "open-config-folder" }));
   }
   window.addEventListener("beforeunload", event => {
-    if (state.dirty) event.preventDefault();
+    if (state.dirty || state.profilesDirty) event.preventDefault();
   });
   setInterval(() => {
     if (!state.token) return;

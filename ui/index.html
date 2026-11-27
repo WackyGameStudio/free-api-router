@@ -30,7 +30,7 @@
     <button type="button" role="tab" data-tab="status" aria-selected="true">상태</button>
     <button type="button" role="tab" data-tab="providers" aria-selected="false">제공자 설정 <span id="dirty-dot" class="dirty-dot" hidden title="저장 안 된 변경"></span></button>
     <button type="button" role="tab" data-tab="test" aria-selected="false">작동 테스트</button>
-    <button type="button" role="tab" data-tab="connect" aria-selected="false">확장 연결</button>
+    <button type="button" role="tab" data-tab="connect" aria-selected="false">연동 <span id="connect-dirty-dot" class="dirty-dot" hidden title="저장 안 된 변경"></span></button>
     <button type="button" role="tab" data-tab="logs" aria-selected="false">로그</button>
   </nav>
   <div id="provider-toolbar" class="subbar" hidden>
@@ -45,6 +45,19 @@
         <button id="add-provider" type="button">제공자 추가</button>
         <button id="reload-config" type="button" class="ghost">되돌리기</button>
         <button id="save-config" type="button" class="primary">저장</button>
+      </div>
+    </div>
+  </div>
+  <div id="profile-toolbar" class="subbar" hidden>
+    <div class="subbar-inner">
+      <div class="actions">
+        <span id="profile-dirty-note" class="dirty-note" hidden>저장 안 된 변경 있음</span>
+      </div>
+      <div class="actions">
+        <select id="add-template" aria-label="추가할 연동 종류"></select>
+        <button id="add-profile" type="button">연동 추가</button>
+        <button id="reload-profiles" type="button" class="ghost">되돌리기</button>
+        <button id="save-profiles" type="button" class="primary">저장</button>
       </div>
     </div>
   </div>
@@ -67,10 +80,9 @@
       <details id="general-settings" class="card general">
         <summary>일반 설정</summary>
         <div class="grid">
-          <label>포트 <input id="g-port" type="number" min="1024" max="65535"><small>바꾸면 라우터를 재시작해야 적용됩니다. 11434·1234는 쓰지 마세요.</small></label>
+          <label>포트 <input id="g-port" type="number" min="1024" max="65535"><small>바꾸면 라우터를 재시작해야 적용됩니다. Immersive Translate를 쓰면 11434·1234는 피하세요.</small></label>
           <label>대기 한도 (ms) <input id="g-maxWaitMs" type="number" min="0" max="120000" placeholder="30000"><small>모든 제공자가 잠시 막혔을 때 기다리는 최대 시간</small></label>
-          <label>요청 전체 한도 (ms) <input id="g-requestDeadlineMs" type="number" min="10000" max="300000" placeholder="95000"><small>확장의 AI 요청 타임아웃(101초)보다 짧게</small></label>
-          <label class="check"><input id="g-validateOutput" type="checkbox"> 다중 문단 형식 검증 후 재시도</label>
+          <label>요청 전체 한도 (ms) <input id="g-requestDeadlineMs" type="number" min="10000" max="300000" placeholder="95000"><small>프로필이 따로 정하지 않을 때. Immersive Translate는 101초에 포기하므로 그보다 짧게</small></label>
           <label class="check"><input id="g-spillOver" type="checkbox"> 앞 순위가 바쁠 때 기다리지 않고 다음 순위로 보내기</label>
           <label class="wide">추가 허용 Origin (한 줄에 하나) <textarea id="g-allowedOrigins" rows="2" placeholder="예: Tampermonkey 사용 시 로그의 origin_rejected 값"></textarea></label>
         </div>
@@ -82,11 +94,12 @@
       <h2>작동 테스트</h2>
       <p class="hint">저장된 설정으로 실제 요청을 보냅니다. 테스트 한 번마다 응답한 제공자의 사용량이 1회 차감됩니다.</p>
       <div class="card test-form">
-        <label>제공자 <select id="test-target"></select></label>
-        <label>번역할 언어 <input id="test-lang" value="Korean" maxlength="40"></label>
-        <label class="wide">원문 <textarea id="test-text" rows="3" maxlength="2000">Hello! This is a connection test for the translation router.</textarea></label>
+        <label>대상 <select id="test-target"></select></label>
+        <label id="test-lang-field">번역할 언어 <input id="test-lang" value="Korean" maxlength="40"></label>
+        <p id="test-kind" class="muted small wide"></p>
+        <label class="wide">보낼 글 <textarea id="test-text" rows="3" maxlength="2000" placeholder="비우면 기본 문장을 보냅니다"></textarea></label>
         <div class="actions wide">
-          <button id="run-test" type="button" class="primary">번역 테스트</button>
+          <button id="run-test" type="button" class="primary">테스트</button>
           <button id="run-all" type="button">모든 제공자 하나씩 테스트</button>
         </div>
       </div>
@@ -94,45 +107,21 @@
     </section>
 
     <section id="tab-connect" class="tab" role="tabpanel" hidden>
-      <h2>Immersive Translate 연결</h2>
-      <p class="hint">확장 설정 → 번역 서비스에서 <b>Custom AI</b>(또는 OpenAI 사용자 지정)를 고르고 아래 값을 넣습니다.</p>
+      <h2>연동</h2>
+      <p class="hint">라우터를 쓰는 앱마다 프로필을 하나씩 둡니다. 앱이 프로필 id를 모델 이름으로 보내면, 그 프로필의 제공자 순서·모델·대기 시간·형식 검사·JSON 모드로 처리합니다. 키·한도·쿨다운은 제공자 설정과 공유합니다.</p>
       <div class="card kv">
         <div class="k">API URL</div>
         <div class="v"><code id="endpoint"></code><button id="copy-endpoint" type="button" class="small-btn">복사</button></div>
+        <div class="k">Base URL</div>
+        <div class="v"><code id="base-endpoint"></code><button id="copy-base-endpoint" type="button" class="small-btn">복사</button><span class="muted">끝에 /chat/completions를 스스로 붙이는 앱용</span></div>
         <div class="k">API Key</div>
         <div class="v"><code id="token-view">••••••••</code><button id="toggle-token" type="button" class="small-btn">보기</button><button id="copy-token" type="button" class="small-btn">복사</button></div>
-        <div class="k">모델</div>
-        <div class="v"><code>auto</code><span class="muted">사용자 정의 모델로 추가. 제공자 id를 넣으면 그 제공자만 씁니다.</span></div>
-        <div class="k">권장값</div>
-        <div class="v">요청당 문단 수 4, 초당 요청 2~3</div>
+        <div class="k">기본 프로필</div>
+        <div class="v"><select id="default-profile" aria-label="기본 프로필"></select><span class="muted">모델에 auto나 제공자 id, 없는 이름을 보낼 때 씁니다.</span></div>
       </div>
-      <p class="hint">API Key는 이 라우터의 로컬 토큰입니다. 제공자 API 키는 확장에 넣지 않습니다.</p>
-
-      <h2>World Story Studio 연결</h2>
-      <p class="hint">World Story Studio → AI 공동 창작 설정 → 공급자 <b>커스텀 API</b>를 고르고 아래 값을 넣습니다. 같은 로컬 토큰과 제공자 키를 그대로 씁니다.</p>
-      <div class="card kv">
-        <div class="k">API 주소</div>
-        <div class="v"><code id="story-endpoint"></code><button id="copy-story-endpoint" type="button" class="small-btn">복사</button></div>
-        <div class="k">API 키</div>
-        <div class="v"><span>위와 같은 로컬 토큰</span><button id="copy-story-token" type="button" class="small-btn">복사</button></div>
-        <div class="k">모델</div>
-        <div class="v"><code>story</code><span class="muted">긴 글·JSON용 프로필(아래). auto나 제공자 id도 고를 수 있습니다.</span></div>
-        <div class="k">권장값</div>
-        <div class="v">초당 최대 요청 1, 요청당 최대 문단 0(앱 기본)</div>
-      </div>
-      <div class="card story-profile">
-        <div class="section-head"><h3>story 프로필</h3><span id="story-state" class="muted"></span></div>
-        <p class="hint">체크한 제공자를 위에서부터 씁니다. 모델을 비우면 제공자 설정의 모델을 씁니다. 키·한도·쿨다운은 제공자 설정과 공유합니다. 분당 토큰 한도보다 큰 요청은 그 제공자를 부르지 않고 건너뜁니다.</p>
-        <div id="story-providers" class="story-providers"></div>
-        <div class="grid">
-          <label>시도당 대기 (초)<input id="story-timeout" type="number" min="5" max="300" step="5"></label>
-          <label class="check wide"><input id="story-json" type="checkbox"> JSON 모드 전달 <small class="muted">앱이 JSON을 요청하면 제공자에 json_object를 요청합니다. 거절하는 제공자는 자동으로 빼고 다시 보냅니다.</small></label>
-        </div>
-        <div class="actions story-actions">
-          <button id="story-reset" type="button" class="ghost">기본값으로</button>
-          <button id="story-save" type="button" class="primary">프로필 저장</button>
-        </div>
-      </div>
+      <p class="hint">API Key는 이 라우터의 로컬 토큰입니다. 제공자 API 키는 앱에 넣지 않습니다.</p>
+      <div id="profile-messages"></div>
+      <div id="profile-list" class="profile-list"></div>
     </section>
 
     <section id="tab-logs" class="tab" role="tabpanel" hidden>

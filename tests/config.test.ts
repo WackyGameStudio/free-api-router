@@ -94,3 +94,8 @@ test("creates a config with a token, adds a missing token, refuses broken JSON",
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("port warnings come from the profiles whose clients cannot use the port", () => {
+  assert.ok(parseRouterConfig({ version: 2, port: 11_434, profiles: [{ id: "it", template: "immersive-translate" }] }).warnings.some(warning => warning.includes("11434")));
+  assert.ok(!parseRouterConfig({ version: 2, port: 11_434, profiles: [{ id: "story" }] }).warnings.some(warning => warning.includes("11434")));
+});

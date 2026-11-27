@@ -84,7 +84,7 @@ h3 { font-size: 15px; margin: 0 0 6px; }
 .subbar { background: var(--panel); border-bottom: 1px solid var(--line); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05); }
 .subbar-inner { max-width: 1080px; margin: 0 auto; padding: 8px 20px; display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
 .dirty-note { font-size: 12px; font-weight: 600; color: var(--warn); }
-#config-messages { scroll-margin-top: 150px; }
+#config-messages, #profile-messages { scroll-margin-top: 150px; }
 .dirty-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); margin-left: 4px; vertical-align: middle; }
 
 main { max-width: 1080px; margin: 0 auto; padding: 20px; }
@@ -212,16 +212,20 @@ dialog .actions { justify-content: flex-end; margin-top: 12px; }
   .log-row .msg { grid-column: 1 / -1; }
 }
 
-/* World Story Studio profile editor */
-#tab-connect h2 + .hint { margin-top: 4px; }
-#tab-connect .card + h2 { margin-top: 28px; }
-.story-profile { margin-top: 12px; }
-.story-profile h3 { margin: 0; font-size: 15px; }
-.story-providers { display: grid; gap: 6px; margin-bottom: 12px; }
-.story-row { display: grid; grid-template-columns: auto minmax(120px, 1fr) minmax(160px, 1.4fr) auto; gap: 8px; align-items: center; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
-.story-row.off { opacity: 0.55; }
-.story-row .name { font-weight: 600; }
-.story-row .name small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; word-break: break-all; }
-.story-row .move { display: flex; gap: 4px; }
-.story-row .move button { padding: 2px 8px; }
-.story-actions { justify-content: flex-end; margin-top: 12px; }
+/* connect: client profiles */
+#tab-connect .kv select { width: auto; min-width: 260px; }
+.profile-list { display: grid; gap: 12px; margin-top: 6px; }
+.profile-card .guide { background: var(--panel-2); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; grid-template-columns: 90px 1fr; gap: 6px 12px; }
+.profile-card .guide .v { font-size: 13px; }
+.profile-card > .grid { margin-bottom: 12px; }
+.profile-card .route-title { margin: 6px 0 4px; font-size: 14px; }
+.profile-card .options { margin-top: 12px; }
+.profile-card label.check small { display: block; flex-basis: 100%; margin-left: 24px; font-weight: 400; }
+.profile-card label.check.wide { flex-wrap: wrap; }
+.route-providers { display: grid; gap: 6px; margin-top: 6px; }
+.route-row { display: grid; grid-template-columns: auto minmax(120px, 1fr) minmax(160px, 1.4fr) auto; gap: 8px; align-items: center; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
+.route-row.off { opacity: 0.55; }
+.route-row .name { font-weight: 600; }
+.route-row .name small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; word-break: break-all; }
+.route-row .move { display: flex; gap: 4px; }
+.route-row .move button { padding: 2px 8px; }

@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { isPresetId, PRESETS, type PresetId, type ProviderLimits } from "./presets.ts";
+import { inferTemplate, isTemplateId, OUTPUT_CHECKS, orderForTemplate, PROFILE_TEMPLATES, template, type OutputCheck, type TemplateId } from "./profiles.ts";
 import type { ResetRule } from "./time.ts";
 
 export const DEFAULT_PORT = 48_735;
@@ -38,66 +39,82 @@ export interface RouterConfig {
   requestDeadlineMs: number;
   /** Longest the router waits for a provider slot before answering 429. */
   maxWaitMs: number;
-  /** Retry another provider when the output drops multi-item markers or `%%` separators. */
-  validateOutput: boolean;
   /** Send requests to the next provider while a higher one is merely at its concurrency limit. */
   spillOver: boolean;
-  /** Extra exact Origin values to accept besides browser-extension origins. */
+  /** Extra exact Origin values to accept besides the same-host settings UI and browser-extension clients. */
   allowedOrigins: string[];
   providers: ProviderConfig[];
-  /** Named routes ("story", …) that reuse the providers above, with their keys, in another order or with other models. */
+  /** 1: the old format, where the Immersive Translate and story profiles are added automatically. 2: profiles are explicit. */
+  configVersion: 1 | 2;
+  /** Named routes: a client sends the profile id as its model name. */
   profiles: RouteProfile[];
+  /**
+   * Route for "auto", for a provider id used as the model, and for unknown model names. One of `profiles`, or an implicit
+   * generic route over every provider when the file names none.
+   */
+  defaultProfile: RouteProfile;
+  /** A profile's client is a browser extension, so chrome-extension:// and moz-extension:// origins are accepted. */
+  extensionOrigins: boolean;
 }
 
 /**
- * A model name clients can request instead of "auto". It reuses the configured providers (URL, key, quotas) but
- * tries only `providers`, in that order, optionally with another model per provider and longer timeouts.
+ * A model name a client can request. It reuses the configured providers (URL, key, quotas) but tries only
+ * `providers`, in that order, optionally with another model per provider and other timeouts. Client-specific
+ * defaults come from its template (src/profiles.ts).
  */
 export interface RouteProfile {
   id: string;
   label: string;
+  template: TemplateId;
   providers: string[];
+  /** The file lists the providers. Otherwise every provider is used in the template's order, new ones included. */
+  providersListed: boolean;
   /** Model per provider id; providers not listed keep their own model. */
   models: Record<string, string>;
   /** Per-attempt upstream timeout; falls back to each provider's timeoutMs. */
   timeoutMs?: number;
   /** Whole-request deadline; falls back to the router's requestDeadlineMs. */
   requestDeadlineMs?: number;
-  /** Translation batch-shape check (markers / %% separators). Off for non-translation clients. */
-  validateOutput: boolean;
+  outputCheck: OutputCheck;
   /**
    * When the client asks for JSON, send `response_format: {"type":"json_object"}` upstream. A provider that rejects it
    * (4xx) is asked again without it, and is not asked with it again until the router restarts.
    */
   jsonMode: boolean;
-  /** Built from defaults because the config file has no profile with this id. */
-  builtIn: boolean;
+  /** Not in the config file: added for a version 1 file, or the generic "auto" route when no defaultProfile is set. */
+  implicit: boolean;
 }
 
-export const STORY_PROFILE_ID = "story";
-/**
- * World Story Studio sends long Korean prompts (20k+ tokens) and expects one JSON object back. Long-context general
- * models go first; translation-tuned or small-TPM tiers go last (too-large requests are skipped anyway).
- */
-const STORY_PRESET_ORDER = ["gemini", "cloudflare", "openrouter", "cohere", "custom", "groq", "zhipu", "zai", "nvidia"];
-export function defaultStoryProfile(providers: ProviderConfig[]): RouteProfile {
-  const rank = (provider: ProviderConfig): number => {
-    const index = STORY_PRESET_ORDER.indexOf(provider.preset);
-    return index < 0 ? STORY_PRESET_ORDER.length : index;
-  };
-  const ordered = providers.map((provider, index) => ({ provider, index })).sort((a, b) => rank(a.provider) - rank(b.provider) || a.index - b.index);
-  return {
-    id: STORY_PROFILE_ID,
-    label: "World Story Studio",
-    providers: ordered.map(entry => entry.provider.id),
+export const LEGACY_TRANSLATE_PROFILE_ID = "immersive-translate";
+export const LEGACY_STORY_PROFILE_ID = "story";
+export const IMPLICIT_DEFAULT_ID = "auto";
+
+/** A profile with its template's defaults, over every provider unless `overrides.providers` lists some. */
+export function profileFromTemplate(
+  templateId: TemplateId,
+  id: string,
+  providers: ReadonlyArray<{ id: string; preset: string }>,
+  overrides: Partial<Omit<RouteProfile, "id" | "template">> = {},
+): RouteProfile {
+  const defaults = template(templateId);
+  const profile: RouteProfile = {
+    id,
+    label: defaults.label,
+    template: templateId,
+    providers: orderForTemplate(templateId, providers),
+    providersListed: false,
     models: {},
-    timeoutMs: 120_000,
-    requestDeadlineMs: 300_000,
-    validateOutput: false,
-    jsonMode: true,
-    builtIn: true,
+    outputCheck: defaults.outputCheck,
+    jsonMode: defaults.jsonMode,
+    implicit: false,
+    ...overrides,
   };
+  if (profile.timeoutMs === undefined && defaults.timeoutMs !== undefined) profile.timeoutMs = defaults.timeoutMs;
+  if (profile.requestDeadlineMs === undefined && defaults.requestDeadlineMs !== undefined) profile.requestDeadlineMs = defaults.requestDeadlineMs;
+  return profile;
 }
+
+const PROFILE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function parseProfiles(raw: unknown, providers: ProviderConfig[], errors: string[], warnings: string[]): RouteProfile[] {
   const profiles: RouteProfile[] = [];
@@ -111,7 +128,7 @@ function parseProfiles(raw: unknown, providers: ProviderConfig[], errors: string
       continue;
     }
     const id = entry.id;
-    if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) || id.toLowerCase() === "auto") {
+    if (typeof id !== "string" || !PROFILE_ID.test(id) || id.toLowerCase() === "auto") {
       errors.push(`${label}.id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} and must not be "auto"`);
       continue;
     }
@@ -126,14 +143,21 @@ function parseProfiles(raw: unknown, providers: ProviderConfig[], errors: string
     }
     seen.add(id.toLowerCase());
     const before = errors.length;
+    let templateId: TemplateId = inferTemplate(id);
+    if (entry.template !== undefined) {
+      if (typeof entry.template === "string" && isTemplateId(entry.template)) templateId = entry.template;
+      else errors.push(`${label}.template must be one of ${Object.keys(PROFILE_TEMPLATES).join(", ")}`);
+    }
     if (entry.label !== undefined && (typeof entry.label !== "string" || entry.label.length > 60)) errors.push(`${label}.label must be a string of at most 60 characters`);
     const ids: string[] = [];
-    if (!Array.isArray(entry.providers) || entry.providers.some(item => typeof item !== "string")) errors.push(`${label}.providers must be an array of provider ids`);
-    else {
-      for (const item of entry.providers as string[]) {
-        const match = known.get(item.toLowerCase());
-        if (!match) warnings.push(`${label}: unknown provider "${item}" ignored`);
-        else if (!ids.includes(match)) ids.push(match);
+    if (entry.providers !== undefined) {
+      if (!Array.isArray(entry.providers) || entry.providers.some(item => typeof item !== "string")) errors.push(`${label}.providers must be an array of provider ids`);
+      else {
+        for (const item of entry.providers as string[]) {
+          const match = known.get(item.toLowerCase());
+          if (!match) warnings.push(`${label}: unknown provider "${item}" ignored`);
+          else if (!ids.includes(match)) ids.push(match);
+        }
       }
     }
     const models: Record<string, string> = {};
@@ -150,17 +174,77 @@ function parseProfiles(raw: unknown, providers: ProviderConfig[], errors: string
     }
     const timeoutMs = entry.timeoutMs === undefined ? undefined : integerField(entry, "timeoutMs", 120_000, 5_000, 300_000, label, errors);
     const requestDeadlineMs = entry.requestDeadlineMs === undefined ? undefined : integerField(entry, "requestDeadlineMs", 300_000, 10_000, 300_000, label, errors);
-    if (entry.validateOutput !== undefined && typeof entry.validateOutput !== "boolean") errors.push(`${label}.validateOutput must be a boolean`);
+    let outputCheck: OutputCheck | undefined;
+    if (entry.outputCheck !== undefined) {
+      if (typeof entry.outputCheck === "string" && (OUTPUT_CHECKS as readonly string[]).includes(entry.outputCheck)) outputCheck = entry.outputCheck as OutputCheck;
+      else errors.push(`${label}.outputCheck must be one of ${OUTPUT_CHECKS.join(", ")}`);
+    } else if (entry.validateOutput !== undefined) {
+      // Version 1 spelling.
+      if (typeof entry.validateOutput === "boolean") outputCheck = entry.validateOutput ? "translation-batch" : "none";
+      else errors.push(`${label}.validateOutput must be a boolean`);
+    }
     if (entry.jsonMode !== undefined && typeof entry.jsonMode !== "boolean") errors.push(`${label}.jsonMode must be a boolean`);
     if (errors.length > before) continue;
-    if (!ids.length) warnings.push(`${label}: no usable provider listed; requests for "${id}" will fail`);
-    const profile: RouteProfile = { id, label: typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : id, providers: ids, models, validateOutput: entry.validateOutput === true, jsonMode: entry.jsonMode !== false, builtIn: false };
-    if (timeoutMs !== undefined) profile.timeoutMs = timeoutMs;
-    if (requestDeadlineMs !== undefined) profile.requestDeadlineMs = requestDeadlineMs;
-    profiles.push(profile);
+    const listed = entry.providers !== undefined;
+    if (listed && !ids.length) warnings.push(`${label}: no usable provider listed; requests for "${id}" will fail`);
+    const overrides: Partial<RouteProfile> = { models };
+    if (listed) {
+      overrides.providers = ids;
+      overrides.providersListed = true;
+    }
+    if (typeof entry.label === "string" && entry.label.trim()) overrides.label = entry.label.trim();
+    if (timeoutMs !== undefined) overrides.timeoutMs = timeoutMs;
+    if (requestDeadlineMs !== undefined) overrides.requestDeadlineMs = requestDeadlineMs;
+    if (outputCheck !== undefined) overrides.outputCheck = outputCheck;
+    if (typeof entry.jsonMode === "boolean") overrides.jsonMode = entry.jsonMode;
+    profiles.push(profileFromTemplate(templateId, id, providers, overrides));
   }
-  if (!seen.has(STORY_PROFILE_ID) && !known.has(STORY_PROFILE_ID)) profiles.push(defaultStoryProfile(providers));
   return profiles;
+}
+
+/**
+ * Version 1 files had the Immersive Translate behaviour on "auto" (top-level validateOutput) and an automatic
+ * "story" profile. Both become profiles here, unless the file already has profiles with those ids.
+ */
+function addLegacyProfiles(source: Record<string, unknown>, providers: ProviderConfig[], profiles: RouteProfile[]): RouteProfile {
+  const taken = new Set([...providers.map(provider => provider.id.toLowerCase()), ...profiles.map(profile => profile.id.toLowerCase())]);
+  let translate = profiles.find(profile => profile.id.toLowerCase() === LEGACY_TRANSLATE_PROFILE_ID);
+  if (!translate) {
+    const outputCheck: OutputCheck = source.validateOutput === false ? "none" : "translation-batch";
+    const free = !taken.has(LEGACY_TRANSLATE_PROFILE_ID);
+    translate = profileFromTemplate("immersive-translate", free ? LEGACY_TRANSLATE_PROFILE_ID : IMPLICIT_DEFAULT_ID, providers, { outputCheck, implicit: true });
+    if (free) profiles.unshift(translate);
+  }
+  if (!taken.has(LEGACY_STORY_PROFILE_ID)) profiles.push(profileFromTemplate("world-story-studio", LEGACY_STORY_PROFILE_ID, providers, { implicit: true }));
+  return translate;
+}
+
+/** The file contents as version 2: what a version 1 file meant, with every profile written out. */
+export function upgradeRawConfig(raw: Record<string, unknown>): Record<string, unknown> {
+  if (raw.version === 2) return raw;
+  const next: Record<string, unknown> = { ...raw, version: 2 };
+  delete next.validateOutput;
+  const providerIds = new Set((Array.isArray(raw.providers) ? raw.providers : []).filter(isRecord).map(entry => String(entry.id).toLowerCase()));
+  const profiles = (Array.isArray(raw.profiles) ? raw.profiles : []).map(entry => {
+    if (!isRecord(entry)) return entry;
+    const copy: Record<string, unknown> = { ...entry };
+    if (copy.template === undefined && typeof copy.id === "string") copy.template = inferTemplate(copy.id);
+    if (copy.outputCheck === undefined && typeof copy.validateOutput === "boolean") copy.outputCheck = copy.validateOutput ? "translation-batch" : "none";
+    delete copy.validateOutput;
+    return copy;
+  });
+  const ids = new Set(profiles.filter(isRecord).map(entry => String(entry.id).toLowerCase()));
+  const free = (id: string): boolean => !ids.has(id) && !providerIds.has(id);
+  if (free(LEGACY_TRANSLATE_PROFILE_ID)) {
+    profiles.unshift({ id: LEGACY_TRANSLATE_PROFILE_ID, template: "immersive-translate", ...(raw.validateOutput === false ? { outputCheck: "none" } : {}) });
+    ids.add(LEGACY_TRANSLATE_PROFILE_ID);
+  }
+  if (free(LEGACY_STORY_PROFILE_ID)) profiles.push({ id: LEGACY_STORY_PROFILE_ID, template: "world-story-studio" });
+  next.profiles = profiles;
+  if (next.defaultProfile === undefined && ids.has(LEGACY_TRANSLATE_PROFILE_ID) && !providerIds.has(LEGACY_TRANSLATE_PROFILE_ID)) {
+    next.defaultProfile = LEGACY_TRANSLATE_PROFILE_ID;
+  }
+  return next;
 }
 
 export interface ParsedConfig {
@@ -363,7 +447,8 @@ export function parseRouterConfig(raw: unknown, env: NodeJS.ProcessEnv = process
   const warnings: string[] = [];
   const source = isRecord(raw) ? raw : {};
   if (!isRecord(raw)) errors.push("config must be a JSON object");
-  if (source.version !== undefined && source.version !== 1) errors.push("version must be 1");
+  if (source.version !== undefined && source.version !== 1 && source.version !== 2) errors.push("version must be 1 or 2");
+  const configVersion: 1 | 2 = source.version === 2 ? 2 : 1;
 
   const authToken = typeof source.authToken === "string" && source.authToken.length >= 32 ? source.authToken : undefined;
   if (source.authToken !== undefined && !authToken) errors.push("authToken must be a string of at least 32 characters");
@@ -374,10 +459,6 @@ export function parseRouterConfig(raw: unknown, env: NodeJS.ProcessEnv = process
     if (Number.isInteger(envPort) && envPort >= 1_024 && envPort <= 65_535) port = envPort;
     else errors.push("FAR_PORT must be an integer between 1024 and 65535");
   }
-  if (port === 11_434 || port === 1_234) {
-    warnings.push(`port ${port}: Immersive Translate rewrites the Origin header for this port; requests will be rejected`);
-  }
-
   const allowedOrigins: string[] = [];
   if (source.allowedOrigins !== undefined) {
     if (!Array.isArray(source.allowedOrigins) || source.allowedOrigins.some(item => typeof item !== "string")) {
@@ -386,6 +467,9 @@ export function parseRouterConfig(raw: unknown, env: NodeJS.ProcessEnv = process
   }
   for (const key of ["validateOutput", "spillOver"]) {
     if (source[key] !== undefined && typeof source[key] !== "boolean") errors.push(`${key} must be a boolean`);
+  }
+  if (configVersion === 2 && source.validateOutput !== undefined) {
+    warnings.push("validateOutput is a version 1 setting and is ignored; set outputCheck on a profile");
   }
 
   const providers: ProviderConfig[] = [];
@@ -399,6 +483,23 @@ export function parseRouterConfig(raw: unknown, env: NodeJS.ProcessEnv = process
     warnings.push("no usable provider configured; every request will fail with 503");
   }
   const profiles = parseProfiles(source.profiles, providers, errors, warnings);
+  let defaultProfile: RouteProfile | undefined;
+  if (configVersion === 1) {
+    if (source.defaultProfile !== undefined) warnings.push("defaultProfile is a version 2 setting and is ignored in a version 1 file");
+    defaultProfile = addLegacyProfiles(source, providers, profiles);
+  } else if (source.defaultProfile !== undefined) {
+    const wanted = typeof source.defaultProfile === "string" ? source.defaultProfile.toLowerCase() : undefined;
+    defaultProfile = profiles.find(profile => profile.id.toLowerCase() === wanted);
+    if (!defaultProfile) errors.push(`defaultProfile must be the id of a profile (got ${JSON.stringify(source.defaultProfile)})`);
+  }
+  defaultProfile ??= profileFromTemplate("generic", IMPLICIT_DEFAULT_ID, providers, { label: "auto", implicit: true });
+
+  const clientTemplates = new Set([...profiles, defaultProfile].map(profile => profile.template));
+  for (const templateId of clientTemplates) {
+    if ((template(templateId).avoidPorts as readonly number[]).includes(port)) {
+      warnings.push(`port ${port}: ${template(templateId).label} rewrites the Origin header for this port; its requests will be rejected`);
+    }
+  }
 
   return {
     config: {
@@ -407,11 +508,13 @@ export function parseRouterConfig(raw: unknown, env: NodeJS.ProcessEnv = process
       authToken,
       requestDeadlineMs: integerField(source, "requestDeadlineMs", 95_000, 10_000, 300_000, "config", errors),
       maxWaitMs: integerField(source, "maxWaitMs", 30_000, 0, 120_000, "config", errors),
-      validateOutput: source.validateOutput !== false,
       spillOver: source.spillOver === true,
       allowedOrigins,
       providers,
+      configVersion,
       profiles,
+      defaultProfile,
+      extensionOrigins: [...clientTemplates].some(templateId => template(templateId).extensionOrigins),
     },
     errors,
     warnings,
@@ -454,7 +557,7 @@ export async function loadRouterConfig(env: NodeJS.ProcessEnv = process.env): Pr
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw new Error(`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}. The file was left untouched.`);
     }
-    raw = { version: 1, authToken: randomBytes(32).toString("base64url"), port: DEFAULT_PORT, providers: [] };
+    raw = { version: 2, authToken: randomBytes(32).toString("base64url"), port: DEFAULT_PORT, providers: [], profiles: [] };
     await writeJsonAtomic(path, raw);
     created = true;
   }

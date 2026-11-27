@@ -33,6 +33,23 @@ function printProviders(loaded: LoadedConfig): void {
   }
 }
 
+function printProfiles(loaded: LoadedConfig): void {
+  const { profiles, defaultProfile, configVersion } = loaded.config;
+  const fallback = profiles.includes(defaultProfile) ? defaultProfile.id : "none (generic route over every provider)";
+  process.stdout.write(`profiles (config version ${configVersion}; "auto" uses ${fallback}):\n`);
+  if (profiles.length === 0) process.stdout.write("  none\n");
+  for (const profile of profiles) {
+    const order = profile.providersListed ? profile.providers.join(", ") || "(none)" : `all (${profile.providers.join(", ") || "none yet"})`;
+    const options = [`check=${profile.outputCheck}`, `json=${profile.jsonMode ? "on" : "off"}`];
+    if (profile.timeoutMs !== undefined) options.push(`timeout=${profile.timeoutMs / 1_000}s`);
+    if (profile.requestDeadlineMs !== undefined) options.push(`deadline=${profile.requestDeadlineMs / 1_000}s`);
+    process.stdout.write(`  model "${profile.id}" [${profile.template}]${profile.implicit ? " (implicit)" : ""}: ${order}; ${options.join(" ")}\n`);
+  }
+  if (configVersion === 1) {
+    process.stdout.write("  Version 1 file: the implicit profiles are added automatically. Saving from the settings UI writes version 2, where every profile can be removed.\n");
+  }
+}
+
 async function main(): Promise<void> {
   const command = process.argv[2] || "serve";
   if (!COMMANDS.includes(command)) {
@@ -70,6 +87,7 @@ async function main(): Promise<void> {
   if (command === "check") {
     process.stdout.write(`config: ${config.configPath}\nendpoint: http://${config.host}:${config.port}/v1/chat/completions\n`);
     printProviders(loaded);
+    printProfiles(loaded);
     if (loaded.errors.length) process.exitCode = 1;
     return;
   }
@@ -117,10 +135,12 @@ async function main(): Promise<void> {
       endpoint: `http://${config.host}:${config.port}/v1/chat/completions`,
       config: config.configPath,
       providers: config.providers.filter(provider => provider.enabled && !provider.configDisabledReason).map(provider => provider.id),
+      profiles: config.profiles.map(profile => profile.id),
+      default_profile: config.defaultProfile.id,
     });
     process.stderr.write(
       `free-api-router ${VERSION} on http://${config.host}:${config.port}/v1/chat/completions\n` +
-        `API key for the extension: npm run token\nSettings UI: npm run ui-url\n`,
+        `API key for clients: npm run token\nSettings UI: npm run ui-url\n`,
     );
   });
 

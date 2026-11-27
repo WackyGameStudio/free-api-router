@@ -44,9 +44,13 @@ const UI_HEADERS = {
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
+/**
+ * No Origin (non-browser clients), the settings UI on this host, browser extensions while a profile's client is one
+ * (Immersive Translate), and the exact origins listed in allowedOrigins.
+ */
 function originAllowed(origin: string | undefined, host: string, config: RouterConfig): boolean {
   if (origin === undefined) return true;
-  return EXTENSION_ORIGIN.test(origin) || origin === `http://${host}` || config.allowedOrigins.includes(origin);
+  return (config.extensionOrigins && EXTENSION_ORIGIN.test(origin)) || origin === `http://${host}` || config.allowedOrigins.includes(origin);
 }
 
 function tokenMatches(header: string | undefined, expected: string): boolean {
@@ -76,6 +80,7 @@ function writeCompletion(response: ServerResponse, result: Extract<RouteResult, 
   const model = `${result.provider.id}:${result.provider.model}`;
   const headers = {
     "X-FAR-Provider": result.provider.id,
+    "X-FAR-Profile": result.profile,
     "X-FAR-Trace-ID": traceId,
     ...(result.shapeMismatch ? { "X-FAR-Warning": "output-shape-mismatch" } : {}),
   };
@@ -158,11 +163,14 @@ export function createRouterServer(deps: ServerDeps): Server {
     }
     response.setHeader("Access-Control-Allow-Headers", "authorization, content-type");
     response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
-    response.setHeader("Access-Control-Expose-Headers", "x-far-provider, x-far-trace-id, x-far-warning, retry-after");
+    response.setHeader("Access-Control-Expose-Headers", "x-far-provider, x-far-profile, x-far-trace-id, x-far-warning, retry-after");
     response.setHeader("Access-Control-Max-Age", "600");
 
     if (!originAllowed(origin, host, config)) {
-      logger.log("origin_rejected", { trace: traceId, origin, hint: "add it to allowedOrigins in config.json if it is yours" }, "warn");
+      const hint = origin && EXTENSION_ORIGIN.test(origin)
+        ? "browser extensions are accepted only while a profile's client is one: add an Immersive Translate profile, or list this origin in allowedOrigins"
+        : "add it to allowedOrigins in config.json if it is yours";
+      logger.log("origin_rejected", { trace: traceId, origin, hint }, "warn");
       sendError(response, 403, "origin_not_allowed", `Origin ${origin} is not allowed`);
       return;
     }
@@ -203,7 +211,7 @@ export function createRouterServer(deps: ServerDeps): Server {
       if (request.method === "GET" && (path === "/v1/models" || path === "/models")) {
         const usable = config.providers.filter(provider => provider.enabled && !provider.configDisabledReason);
         const usableIds = new Set(usable.map(provider => provider.id));
-        const profiles = (config.profiles ?? []).filter(profile => profile.providers.some(id => usableIds.has(id))).map(profile => profile.id);
+        const profiles = config.profiles.filter(profile => profile.providers.some(id => usableIds.has(id))).map(profile => profile.id);
         const ids = ["auto", ...profiles, ...usable.map(provider => provider.id)];
         sendJson(response, 200, { object: "list", data: ids.map(id => ({ id, object: "model", created: 0, owned_by: "free-api-router" })) });
         return;
@@ -229,6 +237,7 @@ export function createRouterServer(deps: ServerDeps): Server {
           {
             trace: traceId,
             model: chat.model,
+            profile: result.profile,
             stream: chat.stream,
             ok: result.ok,
             provider: result.ok ? result.provider.id : undefined,
@@ -242,7 +251,7 @@ export function createRouterServer(deps: ServerDeps): Server {
           writeCompletion(response, result, chat.stream, traceId);
           return;
         }
-        const headers: Record<string, string> = { "X-FAR-Trace-ID": traceId };
+        const headers: Record<string, string> = { "X-FAR-Profile": result.profile, "X-FAR-Trace-ID": traceId };
         if (result.retryAfterMs !== undefined) headers["Retry-After"] = String(Math.ceil(result.retryAfterMs / 1_000));
         sendError(response, result.status, result.code, result.message, headers);
         return;

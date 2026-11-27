@@ -6,6 +6,7 @@ import { createRouterServer } from "../src/http-server.ts";
 import { Logger } from "../src/log.ts";
 import { abortableSleep, FreeApiRouter } from "../src/router.ts";
 import { QuotaStore } from "../src/state.ts";
+import type { RouterConfig } from "../src/config.ts";
 import { completion, provider, routerConfig } from "./helpers.ts";
 
 const EXTENSION = "chrome-extension://bpoadfkcbjbfhfodiogcnhhhpibjhbnh";
@@ -28,7 +29,7 @@ interface Setup {
   close: () => Promise<void>;
 }
 
-async function setup(mode: "ok" | "limited"): Promise<Setup> {
+async function setup(mode: "ok" | "limited", overrides: Partial<RouterConfig> = {}): Promise<Setup> {
   const upstreamRequests: Setup["upstreamRequests"] = [];
   const upstream = createServer(async (request, response) => {
     upstreamRequests.push({ path: request.url ?? "", authorization: request.headers.authorization, body: await body(request) });
@@ -41,7 +42,7 @@ async function setup(mode: "ok" | "limited"): Promise<Setup> {
     response.end(JSON.stringify(completion("[[p1]]\n안녕\n[[p2]]\n세계")));
   });
   const upstreamUrl = await listen(upstream);
-  const config = routerConfig([provider("local", { baseUrl: `${upstreamUrl}/v1`, model: "upstream-model" })]);
+  const config = routerConfig([provider("local", { baseUrl: `${upstreamUrl}/v1`, model: "upstream-model" })], overrides);
   const store = new QuotaStore(undefined);
   const logger = new Logger("error", () => undefined);
   const router = new FreeApiRouter(config, store, { fetch: (input, init) => fetch(input, init), now: Date.now, sleep: abortableSleep, logger });
@@ -83,7 +84,7 @@ test("serves OpenAI-compatible completions to the extension", async () => {
 
     const models = await fetch(`${s.url}/v1/models`, { headers: { origin: EXTENSION, authorization: `Bearer ${s.token}` } });
     assert.equal(models.headers.get("access-control-allow-origin"), EXTENSION);
-    assert.deepEqual(((await models.json()) as { data: Array<{ id: string }> }).data.map(model => model.id), ["auto", "local"]);
+    assert.deepEqual(((await models.json()) as { data: Array<{ id: string }> }).data.map(model => model.id), ["auto", "immersive-translate", "local"]);
 
     const response = await fetch(`${s.url}/v1/chat/completions`, {
       method: "POST",
@@ -92,6 +93,7 @@ test("serves OpenAI-compatible completions to the extension", async () => {
     });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-far-provider"), "local");
+    assert.equal(response.headers.get("x-far-profile"), "immersive-translate");
     const result = (await response.json()) as { model: string; choices: Array<{ message: { content: string } }> };
     assert.equal(result.model, "local:upstream-model");
     assert.equal(result.choices[0]!.message.content, "[[p1]]\n안녕\n[[p2]]\n세계");
@@ -163,6 +165,19 @@ test("passes rate limits on as 429 with Retry-After and rejects bad bodies", asy
       body: JSON.stringify({ messages: [] }),
     });
     assert.equal(empty.status, 400);
+  } finally {
+    await s.close();
+  }
+});
+
+test("browser-extension origins need a profile whose client is an extension", async () => {
+  const s = await setup("ok", { configVersion: 2, profiles: [], extensionOrigins: false, allowedOrigins: ["chrome-extension://abcdefghijklmnopabcdefghijklmnop"] });
+  try {
+    const headers = (origin: string) => ({ origin, authorization: `Bearer ${s.token}` });
+    assert.equal((await fetch(`${s.url}/v1/models`, { headers: headers(EXTENSION) })).status, 403);
+    assert.equal((await fetch(`${s.url}/v1/models`, { headers: headers("chrome-extension://abcdefghijklmnopabcdefghijklmnop") })).status, 200, "listed explicitly");
+    assert.equal((await fetch(`${s.url}/v1/models`, { headers: { authorization: `Bearer ${s.token}` } })).status, 200, "no Origin: desktop and CLI clients");
+    assert.equal((await fetch(`${s.url}/v1/models`, { headers: headers(new URL(s.url).origin) })).status, 200, "the settings UI");
   } finally {
     await s.close();
   }

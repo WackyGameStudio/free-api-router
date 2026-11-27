@@ -1,4 +1,5 @@
-import type { ProviderConfig, RouterConfig } from "../src/config.ts";
+import { profileFromTemplate, type ProviderConfig, type RouteProfile, type RouterConfig } from "../src/config.ts";
+import type { TemplateId } from "../src/profiles.ts";
 import { Logger } from "../src/log.ts";
 import { FreeApiRouter } from "../src/router.ts";
 import { QuotaStore } from "../src/state.ts";
@@ -25,7 +26,14 @@ export function provider(id: string, overrides: Partial<ProviderConfig> = {}): P
   };
 }
 
+/** A profile from a template over the given providers (all of them, in config order, unless listed). */
+export function profile(templateId: TemplateId, id: string, providers: ProviderConfig[], overrides: Partial<Omit<RouteProfile, "id" | "template">> = {}): RouteProfile {
+  return profileFromTemplate(templateId, id, providers, overrides);
+}
+
+/** Defaults to what a version 1 file means: "auto" is the Immersive Translate profile over every provider. */
 export function routerConfig(providers: ProviderConfig[], overrides: Partial<RouterConfig> = {}): RouterConfig {
+  const translate = profile("immersive-translate", "immersive-translate", providers, { implicit: true });
   return {
     host: "127.0.0.1",
     port: 0,
@@ -34,11 +42,13 @@ export function routerConfig(providers: ProviderConfig[], overrides: Partial<Rou
     statePath: "memory",
     requestDeadlineMs: 95_000,
     maxWaitMs: 30_000,
-    validateOutput: true,
     spillOver: false,
     allowedOrigins: [],
     providers,
-    profiles: [],
+    configVersion: 1,
+    profiles: [translate],
+    defaultProfile: translate,
+    extensionOrigins: true,
     ...overrides,
   };
 }

@@ -20,9 +20,13 @@ export interface Attempt {
   ms: number;
 }
 
-export type RouteResult =
+export type RouteResult = (
   | { ok: true; provider: ProviderConfig; completion: Completion; attempts: Attempt[]; shapeMismatch: boolean }
-  | { ok: false; status: number; code: string; message: string; retryAfterMs?: number; attempts: Attempt[] };
+  | { ok: false; status: number; code: string; message: string; retryAfterMs?: number; attempts: Attempt[] }
+) & {
+  /** The profile whose settings handled the request. */
+  profile: string;
+};
 
 export interface RouterDeps {
   fetch: FetchLike;
@@ -78,6 +82,8 @@ export class FreeApiRouter {
   readonly #deps: RouterDeps;
   /** "provider id + model" pairs that rejected response_format json_object; asked without it until restart. */
   readonly #noJsonMode = new Set<string>();
+  /** Unknown model names already logged, so a misconfigured client does not flood the log. */
+  readonly #reportedModels = new Set<string>();
 
   constructor(config: RouterConfig, store: QuotaStore, deps: RouterDeps) {
     this.#config = config;
@@ -95,36 +101,54 @@ export class FreeApiRouter {
   }
 
   /**
-   * "auto" uses every provider in order; a provider id pins the request to that provider only; a profile id
-   * ("story", …) uses that profile's providers in its order, with its model and timeout overrides.
+   * A profile id uses that profile's providers in its order, with its model and timeout overrides. "auto" and
+   * unknown model names use the default profile; a provider id pins the request to that provider, with the default
+   * profile's settings.
    */
   candidates(model: string): ProviderConfig[] {
     return this.#resolve(model).providers;
   }
 
-  #resolve(model: string): { providers: ProviderConfig[]; profile?: RouteProfile } {
-    const wanted = model.toLowerCase();
-    const pinned = this.#config.providers.find(provider => provider.id.toLowerCase() === wanted);
-    if (pinned) return { providers: [pinned] };
-    const profile = (this.#config.profiles ?? []).find(item => item.id.toLowerCase() === wanted);
-    if (!profile) return { providers: this.#config.providers };
-    const providers = profile.providers.flatMap(id => {
-      const provider = this.#config.providers.find(item => item.id === id);
-      if (!provider) return [];
-      // Same id, so quotas, cooldowns and the key stay shared with "auto".
-      return [{ ...provider, model: profile.models[id] ?? provider.model, timeoutMs: profile.timeoutMs ?? provider.timeoutMs }];
+  /** The profile that handles a model name, and whether the name was unknown. */
+  profileFor(model: string): { profile: RouteProfile; unknown: boolean } {
+    const { profile, unknown } = this.#resolve(model);
+    return { profile, unknown };
+  }
+
+  #resolve(model: string): { providers: ProviderConfig[]; profile: RouteProfile; unknown: boolean } {
+    const config = this.#config;
+    const fallback = config.defaultProfile;
+    // Same id, so quotas, cooldowns and the key stay shared across profiles.
+    const apply = (provider: ProviderConfig, profile: RouteProfile): ProviderConfig => ({
+      ...provider,
+      model: profile.models[provider.id] ?? provider.model,
+      timeoutMs: profile.timeoutMs ?? provider.timeoutMs,
     });
-    return { providers, profile };
+    const wanted = model.toLowerCase();
+    const pinned = config.providers.find(provider => provider.id.toLowerCase() === wanted);
+    if (pinned) return { providers: [apply(pinned, fallback)], profile: fallback, unknown: false };
+    const named = wanted === "auto" ? fallback : config.profiles.find(item => item.id.toLowerCase() === wanted);
+    const profile = named ?? fallback;
+    const providers = profile.providers.flatMap(id => {
+      const provider = config.providers.find(item => item.id === id);
+      return provider ? [apply(provider, profile)] : [];
+    });
+    return { providers, profile, unknown: named === undefined };
   }
 
   async route(request: IncomingChatRequest, signal: AbortSignal, traceId: string): Promise<RouteResult> {
     const { now, sleep, logger } = this.#deps;
     const startedAt = now();
-    const { providers, profile } = this.#resolve(request.model);
-    const deadline = startedAt + (profile?.requestDeadlineMs ?? this.#config.requestDeadlineMs);
+    const { providers, profile, unknown } = this.#resolve(request.model);
+    if (unknown && !this.#reportedModels.has(request.model)) {
+      this.#reportedModels.add(request.model);
+      logger.log("unknown_model", { trace: traceId, model: request.model, profile: profile.id, hint: "add a profile with this id, or send auto" }, "warn");
+    }
+    const deadline = startedAt + (profile.requestDeadlineMs ?? this.#config.requestDeadlineMs);
     const waitUntil = Math.min(startedAt + this.#config.maxWaitMs, deadline - CALL_MARGIN_MS);
-    const shape = (profile ? profile.validateOutput : this.#config.validateOutput) ? expectedShape(request.messages) : undefined;
-    const json = Boolean(profile?.jsonMode && request.responseFormat === "json_object");
+    const shape = profile.outputCheck === "translation-batch" ? expectedShape(request.messages) : undefined;
+    const json = profile.jsonMode && request.responseFormat === "json_object";
+    const base = { profile: profile.id };
     const tried = new Set<string>();
     const attempts: Attempt[] = [];
     const promptTokens = minimumPromptTokens(request);
@@ -171,7 +195,7 @@ export class FreeApiRouter {
       attempts.push(attempt);
 
       if (result.type === "ok") {
-        return { ok: true, provider: chosen, completion: result.completion, attempts, shapeMismatch: false };
+        return { ...base, ok: true, provider: chosen, completion: result.completion, attempts, shapeMismatch: false };
       }
       tried.add(chosen.id);
       if (result.type === "mismatch") mismatch ??= { provider: chosen, completion: result.completion };
@@ -180,10 +204,11 @@ export class FreeApiRouter {
 
     if (mismatch) {
       logger.log("shape_mismatch_returned", { trace: traceId, provider: mismatch.provider.id }, "warn");
-      return { ok: true, provider: mismatch.provider, completion: mismatch.completion, attempts, shapeMismatch: true };
+      return { ...base, ok: true, provider: mismatch.provider, completion: mismatch.completion, attempts, shapeMismatch: true };
     }
     if (providers.length > 0 && attempts.length === providers.length && attempts.every(attempt => attempt.result === "skipped:too_large")) {
       return {
+        ...base,
         ok: false,
         status: 413,
         code: "request_too_large",
@@ -192,7 +217,7 @@ export class FreeApiRouter {
       };
     }
     if (requestError && attempts.length > 0 && attempts.every(attempt => attempt.result.startsWith("request:") || attempt.result === "skipped:too_large")) {
-      return { ok: false, status: requestError.status, code: "upstream_rejected_request", message: requestError.message, attempts };
+      return { ...base, ok: false, status: requestError.status, code: "upstream_rejected_request", message: requestError.message, attempts };
     }
     const current = now();
     const resumeAt = Math.min(
@@ -203,6 +228,7 @@ export class FreeApiRouter {
     );
     if (Number.isFinite(resumeAt)) {
       return {
+        ...base,
         ok: false,
         status: 429,
         code: "all_providers_unavailable",
@@ -212,6 +238,7 @@ export class FreeApiRouter {
       };
     }
     return {
+      ...base,
       ok: false,
       status: 503,
       code: "no_provider_available",

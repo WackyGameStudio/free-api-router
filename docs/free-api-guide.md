@@ -41,7 +41,7 @@ Free API Router에 넣을 무료 LLM API를 고르고, 키를 발급받아 설�
 7. ▲▼ 버튼으로 순서를 정하고 **저장**을 누릅니다. 저장하면 재시작 없이 바로 적용됩니다.
 8. 카드의 **테스트** 버튼이나 **작동 테스트** 탭의 **모든 제공자 하나씩 테스트**로 확인합니다. 테스트 1번마다 그 제공자의 사용량이 1건 줄어듭니다.
 9. 모델 ID가 맞는지 모르겠으면 저장한 뒤 모델 칸 옆 **목록**을 눌러 제공자가 실제로 주는 모델 목록에서 고르세요.
-10. **확장 연결** 탭의 API URL과 API Key를 Immersive Translate의 Custom AI 설정에 붙여 넣습니다.
+10. **연동** 탭에서 쓰는 앱의 연동(예: Immersive Translate)을 추가하고 저장한 뒤, 카드에 나온 주소·API Key·모델을 그 앱에 넣습니다([Immersive Translate](integrations/immersive-translate.md), [World Story Studio](integrations/world-story-studio.md)).
 
 ### 설정 파일·환경변수로 (CLI)
 

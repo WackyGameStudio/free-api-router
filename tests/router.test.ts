@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { completion, harness, json, provider, T0 } from "./helpers.ts";
+import { completion, harness, json, profile, provider, T0 } from "./helpers.ts";
 
 const ok = (content = "안녕") => () => json(200, completion(content));
 
@@ -116,9 +116,16 @@ test("output that drops batch markers is retried elsewhere, else returned with a
   assert.equal(flagged.ok && flagged.provider.id, "a");
   assert.equal(flagged.ok && flagged.shapeMismatch, true);
 
-  const off = harness([provider("a"), provider("b")], { a: ok("[[p1]]\n하나 둘"), b: ok(good) }, { validateOutput: false });
+  const both = [provider("a"), provider("b")];
+  const off = harness(both, { a: ok("[[p1]]\n하나 둘"), b: ok(good) }, { defaultProfile: profile("immersive-translate", "immersive-translate", both, { outputCheck: "none" }) });
   const unchecked = await off.run(input);
   assert.equal(unchecked.ok && unchecked.provider.id, "a");
+
+  // A generic default route never checks the batch shape.
+  const generic = harness(both, { a: ok("[[p1]]\n하나 둘"), b: ok(good) }, { profiles: [], defaultProfile: profile("generic", "auto", both, { implicit: true }) });
+  const plain = await generic.run(input);
+  assert.equal(plain.ok && plain.provider.id, "a");
+  assert.equal(plain.profile, "auto");
 });
 
 test("local rpm limits skip a provider without calling it", async () => {

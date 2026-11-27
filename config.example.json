@@ -1,7 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "port": 48735,
-  "validateOutput": true,
+  "defaultProfile": "immersive-translate",
   "providers": [
     {
       "id": "groq",
@@ -51,18 +51,18 @@
   ],
   "profiles": [
     {
+      "id": "immersive-translate",
+      "template": "immersive-translate"
+    },
+    {
       "id": "story",
-      "label": "World Story Studio",
+      "template": "world-story-studio",
       "providers": [
         "gemini",
         "cloudflare",
         "openrouter",
         "groq"
-      ],
-      "models": {},
-      "timeoutMs": 120000,
-      "requestDeadlineMs": 300000,
-      "jsonMode": true
+      ]
     }
   ]
 }

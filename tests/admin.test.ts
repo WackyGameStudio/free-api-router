@@ -216,3 +216,48 @@ test("test, models, reset, logs and shutdown endpoints", async () => {
     await s.close();
   }
 });
+
+test("profiles: a version 1 file is upgraded on save, profiles can be removed, and tests follow the profile", async () => {
+  const s = await setup();
+  try {
+    const got = (await (await call(s, "/v1/admin/config")).json()) as {
+      config: Record<string, unknown>;
+      configVersion: number;
+      profileTemplates: Record<string, unknown>;
+      profiles: Array<{ id: string; implicit: boolean }>;
+      defaultProfile: string | null;
+    };
+    assert.equal(got.configVersion, 1);
+    assert.ok(got.profileTemplates["world-story-studio"]);
+    assert.deepEqual(got.profiles.map(profile => [profile.id, profile.implicit]), [["immersive-translate", true], ["story", true]]);
+    assert.equal(got.defaultProfile, "immersive-translate");
+
+    type TestResult = { ok: boolean; kind: string; profile: string; json?: boolean };
+    const pinned = (await (await call(s, "/v1/admin/test", { method: "POST", body: { target: "local" } })).json()) as TestResult;
+    assert.deepEqual([pinned.ok, pinned.kind, pinned.profile], [true, "translate", "immersive-translate"], "a provider is tested like the default profile's client");
+    const story = (await (await call(s, "/v1/admin/test", { method: "POST", body: { target: "story" } })).json()) as TestResult;
+    assert.deepEqual([story.ok, story.kind, story.profile, story.json], [true, "json", "story", false]);
+
+    // As the UI sends it: keys stay in the file through keepApiKeyOf.
+    const providers = (got.config.providers as Array<Record<string, unknown>>).map(entry => ({ ...entry, keepApiKeyOf: entry.id }));
+    assert.equal((await call(s, "/v1/admin/config", { method: "PUT", body: { config: { ...got.config, providers } } })).status, 200);
+    const file = JSON.parse(await readFile(s.configPath, "utf8")) as Record<string, unknown> & { profiles: Array<{ id: string }> };
+    assert.equal(file.version, 2);
+    assert.equal(file.defaultProfile, "immersive-translate");
+    assert.deepEqual(file.profiles, [
+      { id: "immersive-translate", template: "immersive-translate" },
+      { id: "story", template: "world-story-studio" },
+    ]);
+
+    const next = { ...got.config, providers, version: 2, defaultProfile: "immersive-translate", profiles: file.profiles.filter(profile => profile.id !== "story") };
+    assert.equal((await call(s, "/v1/admin/config", { method: "PUT", body: { config: next } })).status, 200);
+    const models = (await (await call(s, "/v1/models")).json()) as { data: Array<{ id: string }> };
+    assert.deepEqual(models.data.map(model => model.id), ["auto", "immersive-translate", "local"], "story is gone");
+    const chat = await call(s, "/v1/chat/completions", { method: "POST", body: { model: "story", messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(chat.status, 200);
+    assert.equal(chat.headers.get("x-far-profile"), "immersive-translate", "an unknown model falls back to the default profile");
+    assert.equal((await call(s, "/v1/admin/test", { method: "POST", body: { target: "story" } })).status, 404);
+  } finally {
+    await s.close();
+  }
+});
