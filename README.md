@@ -96,7 +96,9 @@ World Story Studio 요청은 번역과 달리 길고(2만 토큰 이상) JSON �
 - WebView2 Runtime(Windows 11에는 기본 포함). 없으면 설정 화면을 기본 브라우저로 엽니다.
 - Node.js 22.18 이상(권장 24). exe 옆 `node\node.exe`나 `node.exe`가 있으면 그것을 먼저 쓰고, 없으면 `PATH`와 `C:\Program Files\nodejs`에서 찾습니다.
 
-빌드에는 .NET 10 SDK가 필요합니다.
+빌드 없이 쓰려면 [Releases](https://github.com/WackyGameStudio/free-api-router/releases)에서 `FreeApiRouter-v<버전>-win-x64.zip`을 받아 압축을 풀고 `FreeApiRouter.exe`를 실행합니다. 위 런타임은 zip에 들어 있지 않습니다. 서명하지 않은 exe라 처음 실행할 때 SmartScreen 경고가 뜰 수 있습니다.
+
+직접 빌드하려면 .NET 10 SDK가 필요합니다.
 
 ```powershell
 npm run build:desktop
