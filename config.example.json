@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "port": 48735,
+  "validateOutput": true,
+  "providers": [
+    {
+      "id": "groq",
+      "preset": "groq",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "model": "openai/gpt-oss-120b",
+      "limits": {
+        "rpm": 30,
+        "rpd": 1000,
+        "tpm": 8000,
+        "tpd": 200000
+      },
+      "extraBody": {
+        "reasoning_effort": "low"
+      }
+    },
+    {
+      "id": "cloudflare",
+      "preset": "cloudflare",
+      "accountId": "REPLACE_WITH_ACCOUNT_ID",
+      "apiKeyEnv": "CLOUDFLARE_API_TOKEN",
+      "model": "@cf/google/gemma-4-26b-a4b-it"
+    },
+    {
+      "id": "gemini",
+      "preset": "gemini",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "model": "gemini-3.5-flash-lite",
+      "limits": {
+        "rpm": 15,
+        "rpd": 500
+      }
+    },
+    {
+      "id": "openrouter",
+      "preset": "openrouter",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "model": "google/gemma-4-31b-it:free"
+    },
+    {
+      "id": "cohere",
+      "preset": "cohere",
+      "apiKeyEnv": "COHERE_API_KEY",
+      "model": "command-a-03-2025",
+      "enabled": false
+    }
+  ],
+  "profiles": [
+    {
+      "id": "story",
+      "label": "World Story Studio",
+      "providers": [
+        "gemini",
+        "cloudflare",
+        "openrouter",
+        "groq"
+      ],
+      "models": {},
+      "timeoutMs": 120000,
+      "requestDeadlineMs": 300000,
+      "jsonMode": true
+    }
+  ]
+}

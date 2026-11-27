@@ -1,0 +1,13 @@
+node_modules/
+dist/
+desktop/bin/
+desktop/obj/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local runtime data and secrets (the router keeps these in %LOCALAPPDATA%, never in the repo)
+/config.json
+/state.json
+.env
+*.tmp
